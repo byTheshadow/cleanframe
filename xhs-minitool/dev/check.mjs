@@ -540,6 +540,77 @@ check('index.html loads no inline script and lists scripts in dependency order',
   }
 });
 
+// --------------------------------------------------- isolation from the site
+
+// The mini-tool must stay a self-contained folder: it is packaged as a zip and
+// runs in a container that has no idea the web app exists. These two checks make
+// that a build-time guarantee instead of a convention.
+check('mini-tool runtime never reaches outside its own folder', () => {
+  // Only the files that actually ship in the zip; comments are stripped because
+  // a note like "ported from project/js/watermark.js" is documentation, not a
+  // dependency.
+  const packaged = allRuntimeFiles.filter((file) =>
+    /(^|[\\/])(index\.html|assets[\\/][^\\/]+\.(js|css))$/.test(file)
+  );
+  const stripComments = (text) =>
+    text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^[ \t]*\/\/[^\n]*$/gm, '');
+
+  const hits = [];
+  const patterns = [
+    ['parent reference', /\.\.\//],
+    ['site directory name', /\bproject\//],
+    ['site module path', /\bjs\/[a-z-]+\.js\b/],
+    ['external URL', /(?:src|href)\s*=\s*["']https?:|url\(\s*https?:/i],
+  ];
+  for (const file of packaged) {
+    const text = stripComments(readFileSync(file, 'utf8'));
+    for (const [label, pattern] of patterns) {
+      const match = pattern.exec(text);
+      if (!match) continue;
+      const line = text.slice(0, match.index).split('\n').length;
+      hits.push(`${relative(root, file)}:${line} ${label}`);
+    }
+  }
+  assert(hits.length === 0, `\n  ${hits.join('\n  ')}`);
+});
+
+check('the web app does not reference the mini-tool', () => {
+  assert(projectRoot, 'could not locate the web project to compare against');
+  const candidates = [
+    join(projectRoot, 'index.html'),
+    join(projectRoot, 'css', 'styles.css'),
+    join(projectRoot, 'server.mjs'),
+  ];
+  const jsDir = join(projectRoot, 'js');
+  if (existsSync(jsDir)) {
+    for (const name of readdirSync(jsDir)) candidates.push(join(jsDir, name));
+  }
+  const hits = [];
+  for (const file of candidates) {
+    if (!existsSync(file)) continue;
+    const text = readFileSync(file, 'utf8');
+    if (text.includes('xhs-minitool')) hits.push(relative(projectRoot, file));
+  }
+  assert(hits.length === 0, `site files reference the mini-tool: ${hits.join(', ')}`);
+});
+
+check('dev tooling only reads the site for fixtures', () => {
+  // verify/e2e scripts are allowed to read the site's test fixtures; anything
+  // else crossing the boundary is a coupling we did not intend.
+  const devDir = join(root, 'dev');
+  const hits = [];
+  for (const name of readdirSync(devDir)) {
+    if (!name.endsWith('.mjs')) continue;
+    const text = readFileSync(join(devDir, name), 'utf8');
+    for (const line of text.split('\n')) {
+      if (!/['"`][^'"`]*\.\.\/[^'"`]*['"`]/.test(line)) continue;
+      if (/tests['"]?\s*,\s*['"]fixtures|assets['"]?\s*,\s*['"]samples|'\.\.'/.test(line)) continue;
+      if (!/fixtures|samples|projectRoot|project/.test(line)) hits.push(`${name}: ${line.trim().slice(0, 90)}`);
+    }
+  }
+  assert(hits.length === 0, `\n  ${hits.join('\n  ')}`);
+});
+
 // ------------------------------------------------------------------- report
 
 const total = passed + failures.length;

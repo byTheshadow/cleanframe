@@ -126,6 +126,26 @@ assets/*.css
 这个 zip 已经用独立工具解开并跑过完整端到端（`node dev/e2e.mjs --root=<解压目录>`，37/37），
 解压文件与源码哈希一致。
 
+## 与网页版的隔离
+
+两套东西住在同一个仓库，但运行时**不共享任何文件**：
+
+| | 网页版 | 小工具 |
+| --- | --- | --- |
+| 入口 | 仓库根 `index.html` | `xhs-minitool/index.html` |
+| 代码形态 | ES Module | 经典脚本（IIFE） |
+| 运行环境 | 浏览器 / GitHub Pages | 小工具容器 |
+
+`dev/check.mjs` 里有三条自动化守卫，把"隔离"从约定变成构建期保证：
+
+1. 小工具运行时文件（`index.html` + `assets/*`）不得出现 `../`、`project/`、
+   `js/xxx.js` 或外部 URL；
+2. 网页版的入口与模块不得出现 `xhs-minitool` 字样；
+3. `dev/` 脚本只允许为读取测试样本跨目录。
+
+唯一的跨目录读，是 `dev/` 里的验证脚本读网页版的 `tests/fixtures` 与
+`assets/samples` 当回归样本——只读、只在开发期、不进 zip。
+
 ## 下一步
 
 1. **真机验证**是现在唯一剩下的事：把 `dist/cleanframe-xhs.zip` 传到创作服务平台，
