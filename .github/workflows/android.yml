@@ -72,21 +72,28 @@ jobs:
             exit 1
           fi
 
-      - uses: gradle/actions/setup-gradle@v4
-
+      # 不用 gradle 缓存：缓存恢复后出现过 Maven Central 解析失败，
+      # 而它只省几分钟，不值得多一个故障源。
+      # Maven Central 偶发中断，因此这里重试三次。
       - name: Build debug APK
         run: |
           set +e
           chmod +x android/gradlew
-          output=$(cd android && ./gradlew assembleDebug --no-daemon --stacktrace 2>&1)
-          code=$?
-          echo "$output"
-          if [ $code -ne 0 ]; then
-            echo "$output" | grep -E '^(\* What went wrong|> |FAILURE|Caused by)' | head -15 | while IFS= read -r line; do
-              [ -n "$line" ] && echo "::error::gradle: $line"
+          for attempt in 1 2 3; do
+            echo "=== attempt $attempt ==="
+            output=$(cd android && ./gradlew assembleDebug --no-daemon --stacktrace 2>&1)
+            code=$?
+            echo "$output"
+            if [ $code -eq 0 ]; then
+              echo "build ok on attempt $attempt"
+              exit 0
+            fi
+            echo "$output" | grep -E 'Could not GET|Could not resolve |handshake|What went wrong|^Caused by' | head -10 | while IFS= read -r line; do
+              [ -n "$line" ] && echo "::error::gradle[$attempt]: $line"
             done
-            exit 1
-          fi
+            sleep 20
+          done
+          exit 1
 
       - uses: actions/upload-artifact@v4
         with:
