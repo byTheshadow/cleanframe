@@ -28,8 +28,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: apk/package-lock.json
 
       - uses: actions/setup-java@v4
         with:
@@ -48,18 +46,44 @@ jobs:
           fi
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --no-audit --no-fund
 
+      - name: Diagnose environment
+        run: |
+          echo "node=$(node -v) npm=$(npm -v) java=$(java -version 2>&1 | head -1)"
+          echo "ANDROID_HOME=${ANDROID_HOME:-unset}"
+          ls -d node_modules/@capacitor/* 2>/dev/null || echo "no @capacitor packages"
+          ls node_modules/.bin 2>/dev/null | grep -i cap || echo "no cap binary"
+
+      # 失败时把错误逐行打成 ::error:: 注解，无授权也能在 API 里读到
       - name: Sync Capacitor
-        run: npx cap sync android
+        run: |
+          set +e
+          output=$(./node_modules/.bin/cap sync android 2>&1)
+          code=$?
+          echo "$output"
+          if [ $code -ne 0 ]; then
+            echo "$output" | tail -15 | while IFS= read -r line; do
+              [ -n "$line" ] && echo "::error::cap sync: $line"
+            done
+            exit 1
+          fi
 
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Build debug APK
         run: |
+          set +e
           chmod +x android/gradlew
-          cd android
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          output=$(cd android && ./gradlew assembleDebug --no-daemon --stacktrace 2>&1)
+          code=$?
+          echo "$output"
+          if [ $code -ne 0 ]; then
+            echo "$output" | grep -E '^(\* What went wrong|> |FAILURE|Caused by)' | head -15 | while IFS= read -r line; do
+              [ -n "$line" ] && echo "::error::gradle: $line"
+            done
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
