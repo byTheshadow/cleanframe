@@ -1,5 +1,8 @@
 node_modules/
 
+# Kotlin 增量编译会话
+.kotlin/
+
 # Capacitor / Gradle 产物
 android/.gradle/
 android/build/

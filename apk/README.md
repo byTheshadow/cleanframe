@@ -27,32 +27,56 @@ blob → FileReader → base64 → Filesystem.writeFile(CACHE) → Share.share(�
 <script type="module" src="js/native-download.js"></script>
 ```
 
+## 工具链
+
+| 项 | 版本 |
+| --- | --- |
+| Capacitor | 9.0.0（filesystem 9.0.0 / share 9.0.2） |
+| JDK | 21（Temurin） |
+| Gradle wrapper | 9.8.2 |
+| Android Gradle Plugin | 9.4.1 |
+| compileSdk / targetSdk | 37 |
+| minSdk | 26 |
+| 包名 / 应用名 | `com.bytheshadow.cleanframe` / 净帧 |
+
+## 构建：以 GitHub Actions 为准
+
+`.github/workflows/android.yml` 在推送 `apk/` 变更到 `feat/apk` 分支时构建，产物是 Actions 页面上的 artifact `cleanframe-debug-apk`（保留 30 天）。
+
+```text
+Actions → Android APK → 最近一次运行 → Artifacts → cleanframe-debug-apk
+```
+
+选 CI 而不是本机构建，是因为这台机器上：
+
+- F: 盘小文件写入比 C: 慢约 200 倍（200 个文件 41.6 s vs 0.2 s），npm 与 Gradle 的缓存写在哪就直接决定构建要 7 分钟还是 1 小时；
+- Gradle 从 Maven Central 拉 Kotlin 编译器时 TLS 握手被中断（`Remote host terminated the handshake`），同一主机用 node/curl 访问却正常，属于本机 Java 网络栈的问题。
+
+CI 机器没有这两个毛病，网络也是正常带宽。
+
+### 本机构建（备用）
+
+`build.ps1` 把 JDK、SDK、Gradle 家目录都指向正确位置再构建。前提是本机能装上依赖：
+
+```powershell
+.\build.ps1
+```
+
+产物：`android/app/build/outputs/apk/debug/app-debug.apk`。
+
 ## 目录
 
 ```
 apk/
-├─ capacitor.config.json   appId=com.bytheshadow.cleanframe / appName=净帧 / webDir=www
-├─ package.json            依赖与脚本（无需构建步骤）
-├─ www/                    应用本体（网页版副本 + 导出桥 + 那行额外 script）
-└─ android/                Capacitor 生成的安卓工程（cap add android 之后出现）
+├─ .github/workflows/android.yml   CI 构建（在仓库根）
+├─ capacitor.config.json           appId / appName / webDir=www
+├─ package.json / package-lock.json
+├─ build.ps1                       本机构建脚本（备用）
+├─ www/                            应用本体（网页版副本 + 导出桥 + 那行额外 script）
+└─ android/                        Capacitor 生成的安卓工程（已提交）
 ```
 
-## 构建
-
-工具链不装系统：JDK 解压在 `F:\github\cleanframe-xhs-starter\toolchain\jdk21`，只在本项目内用。
-
-```powershell
-$env:JAVA_HOME = 'F:\github\cleanframe-xhs-starter\toolchain\jdk21'
-$env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
-$env:Path = "$env:JAVA_HOME\bin;$env:Path"
-
-npm install          # 依赖（npm 缓存已指向工作区内的 .npm-cache）
-npx cap add android  # 首次：生成安卓工程
-npm run sync         # 把 www 打包进安卓工程
-cd android; .\gradlew.bat assembleDebug
-```
-
-产物：`android/app/build/outputs/apk/debug/app-debug.apk`。
+`android/app/src/main/assets/public` 由 `cap sync` 生成，已被 Capacitor 的 `.gitignore` 排除。
 
 ## 待真机/模拟器验证
 
