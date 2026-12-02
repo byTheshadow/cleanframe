@@ -27,6 +27,13 @@ blob → FileReader → base64 → Filesystem.writeFile(CACHE) → Share.share(�
 <script type="module" src="js/native-download.js"></script>
 ```
 
+## 隐私口径与网页版的对齐
+
+| 项 | 设置 | 原因 |
+| --- | --- | --- |
+| `android:allowBackup` | `false` | 默认的自动备份会把 WebView 的 LocalStorage（水印图层设置、上传的 Logo）同步到用户云盘，和网页版「数据只留在本机」的承诺直接冲突 |
+| `INTERNET` 权限 | 保留 | 应用不发起任何网络请求，资源全部打在包里（`https://localhost` 由本地拦截提供）。删掉权限理论上更彻底，但那是本机无法验证的赌注，先留 |
+
 ## 工具链
 
 | 项 | 版本 |
