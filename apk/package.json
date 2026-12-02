@@ -1,0 +1,12 @@
+{
+  "name": "cleanframe-apk",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "净帧安卓包：网页版源码的专用副本 + Capacitor 外壳",
+  "scripts": {
+    "sync": "cap sync android",
+    "android": "cap open android",
+    "build": "cap sync android && cd android && gradlew.bat assembleDebug"
+  }
+}

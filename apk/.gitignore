@@ -1,0 +1,12 @@
+node_modules/
+
+# Capacitor / Gradle 产物
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/capacitor-cordova-android-plugins/
+*.iml
+*.apk
+*.aab

@@ -1,0 +1,12 @@
+{
+  "appId": "com.bytheshadow.cleanframe",
+  "appName": "净帧",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true
+  }
+}
