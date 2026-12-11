@@ -9,6 +9,7 @@ import {
   extensionForMime,
 } from '../js/metadata.js';
 import { createZip, crc32, sanitizeFileName, uniqueName } from '../js/zip.js';
+import { deflateSync } from 'node:zlib';
 
 const root = new URL('../', import.meta.url);
 
@@ -195,4 +196,82 @@ test('CRC32 and ZIP32 store entries are valid', async () => {
   assert.equal(new TextDecoder().decode(entries[1].data), '世界');
   assert.equal(entries[0].flags & 0x0800, 0x0800);
   assert.equal(entries[1].flags & 0x0800, 0x0800);
+});
+
+/* 像素隐写（NovelAI / stealth pnginfo）回归测试 ------------------------------ */
+
+function pngChunk(type, data) {
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length);
+  const body = Buffer.concat([Buffer.from(type, 'ascii'), Buffer.from(data)]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(body));
+  return Buffer.concat([length, body, crc]);
+}
+
+// 造一张 alpha 通道最低位携带 payload 的 RGBA PNG
+function rgbaPngWithLsbPayload(size, payload) {
+  const bits = [];
+  for (const byte of payload) for (let k = 7; k >= 0; k -= 1) bits.push((byte >> k) & 1);
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+
+  const raw = Buffer.alloc(size * (1 + size * 4));
+  let bit = 0;
+  for (let y = 0; y < size; y += 1) {
+    const rowStart = y * (1 + size * 4);
+    for (let x = 0; x < size; x += 1) {
+      const p = rowStart + 1 + x * 4;
+      raw[p] = 120;
+      raw[p + 1] = 80;
+      raw[p + 2] = 40;
+      raw[p + 3] = 0xfe | (bit < bits.length ? bits[bit] : 0);
+      bit += 1;
+    }
+  }
+
+  return new Uint8Array(
+    Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      pngChunk('IHDR', ihdr),
+      pngChunk('IDAT', deflateSync(raw)),
+      pngChunk('IEND', Buffer.alloc(0)),
+    ]),
+  );
+}
+
+test('pixel LSB steganography is reported instead of silently ignored', async () => {
+  const hidden = JSON.stringify({ prompt: 'hidden prompt', seed: 42 });
+  const payload = Buffer.concat([
+    Buffer.from('stealth_pngcomp', 'ascii'),
+    deflateSync(Buffer.from(hidden, 'utf8')),
+  ]);
+
+  const file = new File([rgbaPngWithLsbPayload(40, payload)], 'stealth.png', { type: 'image/png' });
+  const analysis = await inspectImage(file);
+
+  const field = allRows(analysis).find((row) => row.label === '像素隐写');
+  assert.ok(field, '清单一栏应报告像素隐写');
+  assert.match(field.value, /stealth_pngcomp/);
+  assert.match(field.value, /hidden prompt/, '应能读出隐藏内容的一部分');
+  assert.equal(analysis.stealth.found, true);
+  assert.equal(analysis.stealth.carrier, 'Alpha 通道');
+  assert.ok(
+    analysis.risks.some((risk) => risk.id === 'stealth' && risk.severity === 'high'),
+    '应作为高危项出现',
+  );
+});
+
+test('ordinary PNG without steganography is not flagged', async () => {
+  const plain = new File([rgbaPngWithLsbPayload(40, Buffer.from('nothing hidden here'))], 'plain.png', {
+    type: 'image/png',
+  });
+  const analysis = await inspectImage(plain);
+  assert.equal(analysis.stealth.checked, true);
+  assert.equal(analysis.stealth.found, false);
+  assert.ok(!analysis.risks.some((risk) => risk.id === 'stealth'));
 });

@@ -953,6 +953,13 @@ function updateStagePrivacy(item) {
   const viewingResult = state.previewView === 'result' && item.result;
   if (viewingResult?.cleaned) {
     els.stagePrivacy.hidden = false;
+    // 容器级清理只删数据块，像素里的隐写副本还在，不能报“已清理”
+    if (item.analysis?.stealth?.found) {
+      els.stagePrivacy.classList.remove('is-safe');
+      use?.setAttribute('href', '#i-alert');
+      els.stagePrivacyText.textContent = '文件信息已清理 · 像素隐写仍在';
+      return;
+    }
     els.stagePrivacy.classList.add('is-safe');
     use?.setAttribute('href', '#i-shield');
     els.stagePrivacyText.textContent = '隐藏信息已清理';
@@ -1323,7 +1330,11 @@ async function applyClean() {
   }
   renderAll();
   const cancelled = Boolean(job.cancel && successes.length < targets.length);
-  const message = buildResultMessage('已清理', successes.length, failures.length, cancelled);
+  const stealthCount = successes.filter((item) => item.analysis?.stealth?.found).length;
+  let message = buildResultMessage('已清理', successes.length, failures.length, cancelled);
+  if (stealthCount) {
+    message += `；另有 ${stealthCount} 张的像素里仍藏着参数，本次未移除。`;
+  }
   showToast(message, {
     type: failures.length ? 'error' : 'success',
     actionLabel: successes.length ? '撤销' : '',
