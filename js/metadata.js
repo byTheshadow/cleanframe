@@ -650,6 +650,7 @@ async function parsePng(bytes, record) {
   if (!record.width || !record.height) record.notes.push('未找到 PNG 尺寸信息');
   if (record.hasExif) addField(record, 'technical', 'EXIF', '已嵌入');
   if (record.hasIcc) addField(record, 'technical', 'ICC 色彩配置', '已嵌入');
+  await scanPngStealth(bytes, record);
 }
 
 function handlePngText(keyword, value, record) {
@@ -699,6 +700,221 @@ function shouldKeepPngChunk(type) {
     return true;
   }
   return ['iCCP', 'sRGB', 'gAMA', 'cHRM', 'sBIT', 'bKGD', 'acTL', 'fcTL', 'fdAT'].includes(type);
+}
+
+/* -------------------------------------------------------------------------- */
+/* 像素隐写（stealth pnginfo）                                                  */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * NovelAI 与 stealth-pnginfo 系扩展（A1111 / Forge / ComfyUI）把生成参数复制一份
+ * 进像素最低位：alpha 或 RGB 通道，压缩或未压缩，共四种组合。这份副本不在任何
+ * 数据块里，所以容器级剥离（stripPngBytes）碰不到它 —— 文本块删干净了，
+ * 像素里那份还在。要判断有没有，只能把像素解出来看最低位。
+ */
+
+const STEALTH_SIGNATURES = [
+  { magic: 'stealth_pnginfo', compressed: false },
+  { magic: 'stealth_pngcomp', compressed: true },
+  { magic: 'stealth_rgbinfo', compressed: false },
+  { magic: 'stealth_rgbcomp', compressed: true },
+];
+
+const STEALTH_MAX_PIXELS = 30e6;
+
+function pngChannelCount(colorType) {
+  if (colorType === 2) return 3;
+  if (colorType === 4) return 2;
+  if (colorType === 6) return 4;
+  return 0;
+}
+
+function paethPredictor(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+function unfilterPngRows(raw, width, height, bpp, rowLimit = height) {
+  const rows = Math.max(0, Math.min(height, rowLimit));
+  const stride = width * bpp;
+  const out = new Uint8Array(stride * rows);
+  let pos = 0;
+  for (let y = 0; y < rows; y++) {
+    if (pos >= raw.length) break;
+    const filter = raw[pos++];
+    const rowStart = y * stride;
+    const prevStart = rowStart - stride;
+    for (let x = 0; x < stride; x++) {
+      if (pos >= raw.length) break;
+      const value = raw[pos++];
+      const a = x >= bpp ? out[rowStart + x - bpp] : 0;
+      const b = y > 0 ? out[prevStart + x] : 0;
+      const c = x >= bpp && y > 0 ? out[prevStart + x - bpp] : 0;
+      let decoded = value;
+      if (filter === 1) decoded = value + a;
+      else if (filter === 2) decoded = value + b;
+      else if (filter === 3) decoded = value + ((a + b) >> 1);
+      else if (filter === 4) decoded = value + paethPredictor(a, b, c);
+      else if (filter !== 0) throw new Error('未知的 PNG 行过滤器');
+      out[rowStart + x] = decoded & 0xff;
+    }
+  }
+  return out;
+}
+
+// 把指定通道的最低有效位按 MSB-first 打包成字节流，与隐写写入方的约定一致
+function lsbByteStream(pixels, pixelCount, bpp, channels) {
+  const totalBits = pixelCount * channels.length;
+  const out = new Uint8Array(Math.floor(totalBits / 8));
+  let bitIndex = 0;
+  for (let i = 0; i < pixelCount; i++) {
+    const base = i * bpp;
+    for (const channel of channels) {
+      const bit = pixels[base + channel] & 1;
+      if (bitIndex >> 3 < out.length) out[bitIndex >> 3] |= bit << (7 - (bitIndex & 7));
+      bitIndex += 1;
+    }
+  }
+  return out;
+}
+
+function bytesMatchAscii(bytes, offset, text) {
+  if (offset + text.length > bytes.length) return false;
+  for (let i = 0; i < text.length; i += 1) {
+    if (bytes[offset + i] !== text.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function printableText(value) {
+  const text = String(value || '')
+    .replace(/\0+$/g, '')
+    .trim();
+  if (text.length < 4) return '';
+  const controls = (text.match(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g) || []).length;
+  return controls > text.length * 0.02 ? '' : text;
+}
+
+async function describeStealthPayload(stream, signature) {
+  const payload = stream.subarray(signature.magic.length);
+  if (!payload.length) return '';
+  if (!signature.compressed) {
+    const text = printableText(decodeText(payload));
+    return text ? truncate(text, 120) : '';
+  }
+  try {
+    const decoded = (await inflatePartial(payload)) || (await inflate(payload));
+    const text = printableText(decodeText(decoded));
+    if (text) return truncate(text, 120);
+  } catch {
+    // 解不开也不影响"存在隐写"这个结论，下面退回字节数
+  }
+  return `${payload.length} 字节压缩载荷`;
+}
+
+async function scanPngStealth(bytes, record) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 8;
+  let header = null;
+  const idat = [];
+
+  while (offset + 12 <= bytes.length) {
+    const length = view.getUint32(offset);
+    const type = ascii(bytes, offset + 4, 4);
+    const dataStart = offset + 8;
+    if (dataStart + length + 4 > bytes.length) break;
+    if (type === 'IHDR' && length >= 13) {
+      header = {
+        width: view.getUint32(dataStart),
+        height: view.getUint32(dataStart + 4),
+        bitDepth: bytes[dataStart + 8],
+        colorType: bytes[dataStart + 9],
+        interlace: bytes[dataStart + 12],
+      };
+    } else if (type === 'IDAT') {
+      idat.push(bytes.subarray(dataStart, dataStart + length));
+    } else if (type === 'IEND') {
+      break;
+    }
+    offset = dataStart + length + 4;
+  }
+
+  const unsupported = (reason) => {
+    addField(record, 'technical', '像素隐写', `未检查（${reason}）`);
+    record.stealth = { checked: false, found: false, reason };
+  };
+
+  if (!header) return unsupported('缺少 IHDR');
+  if (header.bitDepth !== 8) return unsupported(`位深 ${header.bitDepth} 位`);
+  if (header.interlace !== 0) return unsupported('隔行存储');
+  if (header.colorType === 3) return unsupported('索引色');
+  const bpp = pngChannelCount(header.colorType);
+  if (!bpp) return unsupported('无像素通道');
+  if (header.width * header.height > STEALTH_MAX_PIXELS) return unsupported('像素过多');
+
+  let pixels;
+  let fullRaw;
+  try {
+    const raw = await inflate(concatBytes(idat));
+    // 签名在第一个像素的最低位，只要够读签名的那几行就够
+    const firstRowBits = header.width * (header.colorType === 6 || header.colorType === 4 ? 1 : 3);
+    const rowsNeeded = Math.max(1, Math.ceil(120 / Math.max(1, firstRowBits)));
+    pixels = unfilterPngRows(raw, header.width, header.height, bpp, rowsNeeded);
+    fullRaw = raw;
+  } catch {
+    return unsupported('像素数据无法解压');
+  }
+
+  const carriers = [];
+  if (header.colorType === 4 || header.colorType === 6) {
+    carriers.push({ name: 'Alpha 通道', channels: [bpp - 1] });
+  }
+  carriers.push({ name: 'RGB 通道', channels: [0, 1, 2] });
+
+  const previewCount = Math.floor(pixels.length / bpp);
+  for (const carrier of carriers) {
+    const stream = lsbByteStream(pixels, previewCount, bpp, carrier.channels);
+    for (const signature of STEALTH_SIGNATURES) {
+      if (!bytesMatchAscii(stream, 0, signature.magic)) continue;
+
+      // 命中之后才需要整幅像素，用来取出隐藏内容的一小段预览
+      let detail = '';
+      try {
+        const fullPixels = unfilterPngRows(fullRaw, header.width, header.height, bpp);
+        const fullStream = lsbByteStream(fullPixels, header.width * header.height, bpp, carrier.channels);
+        detail = await describeStealthPayload(fullStream, signature);
+      } catch {
+        detail = '';
+      }
+
+      record.stealth = {
+        checked: true,
+        found: true,
+        signature: signature.magic,
+        carrier: carrier.name,
+      };
+      addField(
+        record,
+        'technical',
+        '像素隐写',
+        `${signature.magic}（${carrier.name}）${detail ? ` · ${detail}` : ''}`,
+      );
+      record.risks.push({
+        id: 'stealth',
+        severity: 'high',
+        label: '像素隐写参数',
+        detail: `${carrier.name}最低位藏有 ${signature.magic}`,
+      });
+      return;
+    }
+  }
+
+  record.stealth = { checked: true, found: false };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1516,6 +1732,35 @@ async function inflate(bytes) {
   if (typeof DecompressionStream === 'undefined') throw new Error('浏览器不支持解压');
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'));
   return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+/*
+ * 隐写载荷后面跟着填满整幅图的填充比特，压缩流收尾时必然报错。
+ * 报错之前已经产出的内容是有效的，而这里只需要一小段预览，所以留着一半也比没有强。
+ */
+async function inflatePartial(bytes) {
+  if (typeof DecompressionStream === 'undefined') return null;
+  let decompressor;
+  try {
+    decompressor = new DecompressionStream('deflate');
+  } catch {
+    return null;
+  }
+  const writer = decompressor.writable.getWriter();
+  const reader = decompressor.readable.getReader();
+  writer.write(bytes).catch(() => {});
+  writer.close().catch(() => {});
+  const chunks = [];
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.length) chunks.push(value);
+    }
+  } catch {
+    // 见函数注释：收尾报错不影响已经解出来的部分
+  }
+  return chunks.length ? concatBytes(chunks) : null;
 }
 
 export async function reencodeImage(blob, mime = 'image/jpeg', quality = 0.95) {
