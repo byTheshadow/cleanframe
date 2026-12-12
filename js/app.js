@@ -953,8 +953,8 @@ function updateStagePrivacy(item) {
   const viewingResult = state.previewView === 'result' && item.result;
   if (viewingResult?.cleaned) {
     els.stagePrivacy.hidden = false;
-    // 容器级清理只删数据块，像素里的隐写副本还在，不能报“已清理”
-    if (item.analysis?.stealth?.found) {
+    // 像素里的隐写副本只有重写像素才能移除；没移除成功就不能报“已清理”
+    if (item.analysis?.stealth?.found && !viewingResult.stealthRemoved) {
       els.stagePrivacy.classList.remove('is-safe');
       use?.setAttribute('href', '#i-alert');
       els.stagePrivacyText.textContent = '文件信息已清理 · 像素隐写仍在';
@@ -1105,7 +1105,8 @@ function renderMetadataPanel() {
     return;
   }
 
-  const risks = analysis.risks || [];
+  const stealthResolved = Boolean(item.result?.cleaned && item.result.stealthRemoved);
+  const risks = (analysis.risks || []).filter((risk) => !(stealthResolved && risk.id === 'stealth'));
   const gpsRisk = risks.find((risk) => risk.id === 'gps');
   const processedNote = item.result?.cleaned ? ' 当前展示的是原图信息；导出的结果已经清理。' : '';
   const riskTitle = risks.length
@@ -1290,6 +1291,7 @@ async function applyClean() {
         const result = makeResult(item, output, {
           hasWatermark,
           cleaned: true,
+          stealthRemoved: output.stealthRemoved,
           suffix: hasWatermark ? '-watermark' : '-clean',
           removedBytes: output.removedBytes,
         });
@@ -1330,10 +1332,16 @@ async function applyClean() {
   }
   renderAll();
   const cancelled = Boolean(job.cancel && successes.length < targets.length);
-  const stealthCount = successes.filter((item) => item.analysis?.stealth?.found).length;
+  const stealthRemovedCount = successes.filter((item) => item.result?.stealthRemoved).length;
+  const stealthLeftCount = successes.filter(
+    (item) => item.analysis?.stealth?.found && !item.result?.stealthRemoved,
+  ).length;
   let message = buildResultMessage('已清理', successes.length, failures.length, cancelled);
-  if (stealthCount) {
-    message += `；另有 ${stealthCount} 张的像素里仍藏着参数，本次未移除。`;
+  if (stealthRemovedCount) {
+    message += `；${stealthRemovedCount} 张的像素隐写参数已一并移除。`;
+  }
+  if (stealthLeftCount) {
+    message += `；另有 ${stealthLeftCount} 张的像素里仍藏着参数（这种 PNG 布局无法安全重写），本次未移除。`;
   }
   showToast(message, {
     type: failures.length ? 'error' : 'success',
@@ -1466,6 +1474,7 @@ function makeResult(item, output, options) {
     height: output.height || item.height,
     hasWatermark: Boolean(options.hasWatermark),
     cleaned: Boolean(options.cleaned),
+    stealthRemoved: Boolean(options.stealthRemoved),
     suffix: options.suffix || '-clean',
     extension,
     removedBytes: Math.max(0, Number(options.removedBytes) || 0),

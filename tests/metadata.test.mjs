@@ -9,7 +9,7 @@ import {
   extensionForMime,
 } from '../js/metadata.js';
 import { createZip, crc32, sanitizeFileName, uniqueName } from '../js/zip.js';
-import { deflateSync } from 'node:zlib';
+import { deflateSync, inflateSync } from 'node:zlib';
 
 const root = new URL('../', import.meta.url);
 
@@ -274,4 +274,109 @@ test('ordinary PNG without steganography is not flagged', async () => {
   assert.equal(analysis.stealth.checked, true);
   assert.equal(analysis.stealth.found, false);
   assert.ok(!analysis.risks.some((risk) => risk.id === 'stealth'));
+});
+
+// 把 PNG 还原成 RGBA 像素，用来比对清理前后到底动了什么
+function decodeRgba(bytes) {
+  const buf = Buffer.from(bytes);
+  let off = 8;
+  let width = 0;
+  let height = 0;
+  let colorType = 0;
+  const idat = [];
+  while (off + 12 <= buf.length) {
+    const length = buf.readUInt32BE(off);
+    const type = buf.toString('ascii', off + 4, off + 8);
+    if (type === 'IHDR') {
+      width = buf.readUInt32BE(off + 8);
+      height = buf.readUInt32BE(off + 12);
+      colorType = buf[off + 17];
+    }
+    if (type === 'IDAT') idat.push(buf.subarray(off + 8, off + 8 + length));
+    if (type === 'IEND') break;
+    off += 12 + length;
+  }
+
+  const bpp = colorType === 6 ? 4 : 3;
+  const raw = inflateSync(Buffer.concat(idat));
+  const stride = width * bpp;
+  const pixels = Buffer.alloc(stride * height);
+  let pos = 0;
+  for (let y = 0; y < height; y += 1) {
+    const filter = raw[pos];
+    pos += 1;
+    const rowStart = y * stride;
+    for (let x = 0; x < stride; x += 1) {
+      const value = raw[pos];
+      pos += 1;
+      const a = x >= bpp ? pixels[rowStart + x - bpp] : 0;
+      const b = y > 0 ? pixels[rowStart - stride + x] : 0;
+      const c = x >= bpp && y > 0 ? pixels[rowStart - stride + x - bpp] : 0;
+      let decoded = value;
+      if (filter === 1) decoded = value + a;
+      else if (filter === 2) decoded = value + b;
+      else if (filter === 3) decoded = value + ((a + b) >> 1);
+      else if (filter === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        decoded = value + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c);
+      }
+      pixels[rowStart + x] = decoded & 0xff;
+    }
+  }
+  return { width, height, pixels };
+}
+
+test('stealth payload is removed from the pixels, not just from the chunks', async () => {
+  const json = JSON.stringify({ prompt: 'hidden prompt', seed: 42 });
+  const payload = Buffer.concat([
+    Buffer.from('stealth_pngcomp', 'ascii'),
+    deflateSync(Buffer.from(json, 'utf8')),
+  ]);
+  const input = rgbaPngWithLsbPayload(40, payload);
+  const file = new File([input], 'stealth.png', { type: 'image/png' });
+
+  const analysis = await inspectImage(file);
+  assert.equal(analysis.stealth.found, true);
+
+  const result = await stripMetadata(file, analysis);
+  assert.equal(result.method, 'pixels-rewritten');
+  assert.equal(result.stealthRemoved, true);
+
+  const cleaned = new Uint8Array(await result.blob.arrayBuffer());
+  const recheck = await inspectImage(new File([cleaned], 'clean.png', { type: 'image/png' }));
+  assert.equal(recheck.stealth.found, false, '清理后不应再检测到隐写');
+
+  const before = decodeRgba(input);
+  const after = decodeRgba(cleaned);
+  assert.equal(after.width, before.width);
+  assert.equal(after.height, before.height);
+
+  let rgbDiff = 0;
+  let alphaMax = 0;
+  for (let i = 0; i < before.width * before.height; i += 1) {
+    const base = i * 4;
+    for (const channel of [0, 1, 2]) {
+      if (before.pixels[base + channel] !== after.pixels[base + channel]) rgbDiff += 1;
+    }
+    alphaMax = Math.max(alphaMax, Math.abs(before.pixels[base + 3] - after.pixels[base + 3]));
+  }
+  assert.equal(rgbDiff, 0, '颜色通道不应有任何改动');
+  assert.ok(alphaMax <= 1, `alpha 最多只应差最低位，实测 ${alphaMax}`);
+});
+
+test('PNG without stealth data stays byte-for-byte identical after cleaning', async () => {
+  const input = rgbaPngWithLsbPayload(40, Buffer.from('ordinary pixels, no signature'));
+  const file = new File([input], 'plain.png', { type: 'image/png' });
+  const analysis = await inspectImage(file);
+
+  const result = await stripMetadata(file, analysis);
+  assert.equal(result.method, 'container-stripped');
+  assert.equal(result.stealthRemoved, false);
+  assert.ok(
+    Buffer.from(await result.blob.arrayBuffer()).equals(Buffer.from(input)),
+    '没有隐写的图不应被重写',
+  );
 });
