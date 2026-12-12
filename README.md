@@ -51,7 +51,7 @@ npm start
 - 读取 JPEG 的 EXIF、GPS、XMP、IPTC / Photoshop 字段、注释与 ICC 信息。
 - 读取 PNG 的 `tEXt`、`zTXt`、`iTXt`、`eXIf`、`tIME`、`pHYs`。
 - 读取 WebP 的 `EXIF`、`XMP `、`ICCP`。
-- **识别像素隐写**：NovelAI 与 stealth-pnginfo 系工具（A1111 / Forge / ComfyUI）会把生成参数复制进 alpha 或 RGB 通道的最低位。这份副本不在任何数据块里，删掉文字信息也还在，所以净帧会单独扫描像素，把读出来的参数标为高危项。
+- **识别像素隐写**：NovelAI 会按列把生成参数写进 alpha 通道的最低位，A1111 / Forge / ComfyUI 的 stealth-pnginfo 系工具则可能使用逐行的 alpha 或 RGB 最低位。这些副本不在任何数据块里，删掉文字信息也还在，所以净帧会单独扫描像素，把读出来的参数标为高危项。
 - 自动标记精确位置、机身序列号、作者 / 版权、拍摄时间等字段。
 - 字段按文件、相机、拍摄参数、位置、作者、描述、时间、软件、XMP、IPTC、技术分组，可逐项展开。
 - 一键复制全部元数据文本。
@@ -112,7 +112,7 @@ npm start
 | ZIP 总量 | 建议不超过 450 MB |
 | 不含 | HEIC / AVIF / GIF / TIFF（建议先转为 JPEG 或 PNG） |
 | 清理方式 | 非旋转图片保留原始压缩数据；带旋转信息的图片处理时重新编码以转正（JPEG 质量 0.95）；PNG 含像素隐写时会重写像素并重新压缩 |
-| 像素隐写 | 支持检测与清除 PNG 的 alpha / RGB 通道最低位隐写（`stealth_pnginfo` / `stealth_pngcomp` / `stealth_rgbinfo` / `stealth_rgbcomp`）。**WebP 的隐写尚未覆盖** |
+| 像素隐写 | 支持检测与清除 PNG 的 NovelAI alpha-LSB（列序、gzip、长度字段）以及 stealth-pnginfo 的 alpha / RGB 通道最低位隐写（`stealth_pnginfo` / `stealth_pngcomp` / `stealth_rgbinfo` / `stealth_rgbcomp`）。**WebP 的隐写尚未覆盖** |
 | 水印方式 | 必然重新编码，质量默认 92%；支持多个图层叠加，数量取决于设备内存 |
 | ICC | 默认保留嵌入的 ICC；关闭开关会移除。若因方向校正而重编码，色彩由浏览器解码到画布，无法保证原配置逐字节保留 |
 | 体积提示 | 清理后通常变小；加水印后可能因重新编码而变大，界面不会虚报节省 |

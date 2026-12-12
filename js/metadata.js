@@ -741,6 +741,11 @@ const STEALTH_SIGNATURES = [
   { magic: 'stealth_rgbcomp', compressed: true },
 ];
 
+// NovelAI's official alpha carrier is slightly different from the
+// stealth-pnginfo variants above: alpha values are read column-major, then
+// the magic is followed by a big-endian bit length and a gzip payload.
+const NOVELAI_ALPHA_MAGIC = 'stealth_pngcomp';
+
 const STEALTH_MAX_PIXELS = 30e6;
 
 function pngChannelCount(colorType) {
@@ -804,6 +809,21 @@ function lsbByteStream(pixels, pixelCount, bpp, channels) {
   return out;
 }
 
+function alphaLsbByteStreamColumnMajor(pixels, width, height, bpp, maxBytes = Infinity) {
+  const bitLimit = Math.min(width * height, Math.floor(maxBytes * 8));
+  const out = new Uint8Array(Math.floor(bitLimit / 8));
+  let bitIndex = 0;
+  const alpha = bpp - 1;
+  for (let x = 0; x < width && bitIndex < out.length * 8; x += 1) {
+    for (let y = 0; y < height && bitIndex < out.length * 8; y += 1) {
+      const bit = pixels[(y * width + x) * bpp + alpha] & 1;
+      out[bitIndex >> 3] |= bit << (7 - (bitIndex & 7));
+      bitIndex += 1;
+    }
+  }
+  return out;
+}
+
 function bytesMatchAscii(bytes, offset, text) {
   if (offset + text.length > bytes.length) return false;
   for (let i = 0; i < text.length; i += 1) {
@@ -836,6 +856,35 @@ async function describeStealthPayload(stream, signature) {
     // 解不开也不影响"存在隐写"这个结论，下面退回字节数
   }
   return `${payload.length} 字节压缩载荷`;
+}
+
+function readUint32BE(bytes, offset) {
+  if (offset + 4 > bytes.length) return null;
+  return (
+    bytes[offset] * 0x1000000 +
+    (bytes[offset + 1] << 16) +
+    (bytes[offset + 2] << 8) +
+    bytes[offset + 3]
+  );
+}
+
+async function describeNovelAiPayload(stream) {
+  const lengthBits = readUint32BE(stream, NOVELAI_ALPHA_MAGIC.length);
+  const payloadStart = NOVELAI_ALPHA_MAGIC.length + 4;
+  if (!lengthBits || lengthBits % 8 !== 0) return null;
+  const payloadLength = lengthBits / 8;
+  if (payloadStart + payloadLength > stream.length) return null;
+
+  const payload = stream.subarray(payloadStart, payloadStart + payloadLength);
+  try {
+    const decoded = await gunzip(payload);
+    const text = printableText(decodeText(decoded));
+    return text ? truncate(text, 120) : `${payloadLength} 字节 gzip 载荷`;
+  } catch {
+    // The marker and bounded bit length are enough to identify the carrier;
+    // a browser without gzip support should still be able to clean it.
+    return `${payloadLength} 字节 gzip 载荷`;
+  }
 }
 
 async function scanPngStealth(bytes, record) {
@@ -889,6 +938,67 @@ async function scanPngStealth(bytes, record) {
     fullRaw = raw;
   } catch {
     return unsupported('像素数据无法解压');
+  }
+
+  // The official NovelAI reader transposes the alpha plane before packing
+  // bits (alpha.T.reshape in nai_meta.py), so its first bytes are column-major
+  // rather than the row-major order used by stealth-pnginfo.
+  if (header.colorType === 4 || header.colorType === 6) {
+    try {
+      const fullPixels = unfilterPngRows(fullRaw, header.width, header.height, bpp);
+      const prefix = alphaLsbByteStreamColumnMajor(
+        fullPixels,
+        header.width,
+        header.height,
+        bpp,
+        NOVELAI_ALPHA_MAGIC.length + 4,
+      );
+      if (bytesMatchAscii(prefix, 0, NOVELAI_ALPHA_MAGIC)) {
+        const lengthBits = readUint32BE(prefix, NOVELAI_ALPHA_MAGIC.length);
+        const payloadStart = NOVELAI_ALPHA_MAGIC.length + 4;
+        const availableBits = header.width * header.height;
+        if (
+          lengthBits &&
+          lengthBits % 8 === 0 &&
+          lengthBits <= availableBits - payloadStart * 8
+        ) {
+          const fullStream = alphaLsbByteStreamColumnMajor(
+            fullPixels,
+            header.width,
+            header.height,
+            bpp,
+            payloadStart + lengthBits / 8,
+          );
+          const detail = await describeNovelAiPayload(fullStream);
+          if (detail) {
+            record.stealth = {
+              checked: true,
+              found: true,
+              signature: NOVELAI_ALPHA_MAGIC,
+              carrier: 'Alpha 通道',
+              layout: 'NovelAI alpha LSB',
+            };
+            addField(
+              record,
+              'technical',
+              '像素隐写',
+              `${NOVELAI_ALPHA_MAGIC}（Alpha 通道） · NovelAI alpha LSB${
+                detail ? ` · ${detail}` : ''
+              }`,
+            );
+            record.risks.push({
+              id: 'stealth',
+              severity: 'high',
+              label: '像素隐写参数',
+              detail: 'NovelAI alpha 通道最低位藏有生成参数',
+            });
+            return;
+          }
+        }
+      }
+    } catch {
+      // Fall through to the legacy row-major scanners below.
+    }
   }
 
   const carriers = [];
@@ -1899,6 +2009,12 @@ function elementText(xml, name) {
 async function inflate(bytes) {
   if (typeof DecompressionStream === 'undefined') throw new Error('浏览器不支持解压');
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+async function gunzip(bytes) {
+  if (typeof DecompressionStream === 'undefined') throw new Error('浏览器不支持解压');
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 

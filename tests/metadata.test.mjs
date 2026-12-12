@@ -9,7 +9,7 @@ import {
   extensionForMime,
 } from '../js/metadata.js';
 import { createZip, crc32, sanitizeFileName, uniqueName } from '../js/zip.js';
-import { deflateSync, inflateSync } from 'node:zlib';
+import { deflateSync, gzipSync, inflateSync } from 'node:zlib';
 
 const root = new URL('../', import.meta.url);
 
@@ -243,6 +243,84 @@ function rgbaPngWithLsbPayload(size, payload) {
     ]),
   );
 }
+
+// NovelAI's official alpha carrier: alpha.T.reshape() means pixels are read
+// top-to-bottom in the first column, then top-to-bottom in the next column.
+function novelAiPngWithAlphaPayload(size, metadata) {
+  const compressed = gzipSync(Buffer.from(metadata, 'utf8'));
+  const lengthBits = Buffer.alloc(4);
+  lengthBits.writeUInt32BE(compressed.length * 8);
+  const payload = Buffer.concat([
+    Buffer.from('stealth_pngcomp', 'ascii'),
+    lengthBits,
+    compressed,
+  ]);
+  const bits = [];
+  for (const byte of payload) for (let k = 7; k >= 0; k -= 1) bits.push((byte >> k) & 1);
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+
+  const raw = Buffer.alloc(size * (1 + size * 4));
+  let bit = 0;
+  for (let x = 0; x < size; x += 1) {
+    for (let y = 0; y < size; y += 1) {
+      const p = y * (1 + size * 4) + 1 + x * 4;
+      raw[p] = 120;
+      raw[p + 1] = 80;
+      raw[p + 2] = 40;
+      raw[p + 3] = 0xfe | (bit < bits.length ? bits[bit] : 0);
+      bit += 1;
+    }
+  }
+
+  return new Uint8Array(
+    Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      pngChunk('IHDR', ihdr),
+      pngChunk('IDAT', deflateSync(raw)),
+      pngChunk('IEND', Buffer.alloc(0)),
+    ]),
+  );
+}
+
+test('official NovelAI alpha-LSB layout is detected and removed', async () => {
+  const hidden = JSON.stringify({ Comment: JSON.stringify({ prompt: 'NovelAI hidden prompt', seed: 42 }) });
+  const input = novelAiPngWithAlphaPayload(40, hidden);
+  const file = new File([input], 'novelai.png', { type: 'image/png' });
+
+  const analysis = await inspectImage(file);
+  assert.equal(analysis.stealth.found, true);
+  assert.equal(analysis.stealth.signature, 'stealth_pngcomp');
+  assert.equal(analysis.stealth.carrier, 'Alpha 通道');
+  assert.equal(analysis.stealth.layout, 'NovelAI alpha LSB');
+  assert.match(allRows(analysis).find((row) => row.label === '像素隐写').value, /NovelAI alpha LSB/);
+
+  const result = await stripMetadata(file, analysis);
+  assert.equal(result.method, 'pixels-rewritten');
+  assert.equal(result.stealthRemoved, true);
+
+  const cleaned = new Uint8Array(await result.blob.arrayBuffer());
+  const recheck = await inspectImage(new File([cleaned], 'clean.png', { type: 'image/png' }));
+  assert.equal(recheck.stealth.found, false, '清理后不应再检测到 NovelAI 隐写');
+
+  const before = decodeRgba(input);
+  const after = decodeRgba(cleaned);
+  let rgbDiff = 0;
+  let alphaMax = 0;
+  for (let i = 0; i < before.width * before.height; i += 1) {
+    const base = i * 4;
+    for (const channel of [0, 1, 2]) {
+      if (before.pixels[base + channel] !== after.pixels[base + channel]) rgbDiff += 1;
+    }
+    alphaMax = Math.max(alphaMax, Math.abs(before.pixels[base + 3] - after.pixels[base + 3]));
+  }
+  assert.equal(rgbDiff, 0, '清理 NovelAI alpha LSB 不应改动颜色通道');
+  assert.ok(alphaMax <= 1, `alpha 最多只应差最低位，实测 ${alphaMax}`);
+});
 
 test('pixel LSB steganography is reported instead of silently ignored', async () => {
   const hidden = JSON.stringify({ prompt: 'hidden prompt', seed: 42 });
