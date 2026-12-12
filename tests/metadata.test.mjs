@@ -266,6 +266,76 @@ test('pixel LSB steganography is reported instead of silently ignored', async ()
   );
 });
 
+// 造一张 RGB（无 alpha）的 PNG，载荷藏在 R/G/B 三个通道的最低位
+function rgbPngWithLsbPayload(size, payload) {
+  const bits = [];
+  for (const byte of payload) for (let k = 7; k >= 0; k -= 1) bits.push((byte >> k) & 1);
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2; // RGB
+
+  const raw = Buffer.alloc(size * (1 + size * 3));
+  let bit = 0;
+  for (let y = 0; y < size; y += 1) {
+    const rowStart = y * (1 + size * 3);
+    for (let x = 0; x < size; x += 1) {
+      const p = rowStart + 1 + x * 3;
+      raw[p] = (0xf0 | (bit < bits.length ? bits[bit] : 0)) & 0xff;
+      bit += 1;
+      raw[p + 1] = (0xa0 | (bit < bits.length ? bits[bit] : 0)) & 0xff;
+      bit += 1;
+      raw[p + 2] = (0x50 | (bit < bits.length ? bits[bit] : 0)) & 0xff;
+      bit += 1;
+    }
+  }
+
+  return new Uint8Array(
+    Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      pngChunk('IHDR', ihdr),
+      pngChunk('IDAT', deflateSync(raw)),
+      pngChunk('IEND', Buffer.alloc(0)),
+    ]),
+  );
+}
+
+test('RGB-carrier steganography is detected and removed too', async () => {
+  const json = JSON.stringify({ prompt: 'rgb carrier', seed: 7 });
+  const payload = Buffer.concat([
+    Buffer.from('stealth_rgbinfo', 'ascii'),
+    Buffer.from(json, 'utf8'),
+  ]);
+  const input = rgbPngWithLsbPayload(48, payload);
+  const file = new File([input], 'rgb.png', { type: 'image/png' });
+
+  const analysis = await inspectImage(file);
+  assert.equal(analysis.stealth.found, true);
+  assert.equal(analysis.stealth.carrier, 'RGB 通道');
+
+  const result = await stripMetadata(file, analysis);
+  assert.equal(result.method, 'pixels-rewritten');
+  assert.equal(result.stealthRemoved, true);
+
+  const cleaned = new Uint8Array(await result.blob.arrayBuffer());
+  const recheck = await inspectImage(new File([cleaned], 'clean.png', { type: 'image/png' }));
+  assert.equal(recheck.stealth.found, false);
+
+  // 颜色通道的最低位被清零，其它位不动
+  const before = decodeRgba(input);
+  const after = decodeRgba(cleaned);
+  let maxDiff = 0;
+  for (let i = 0; i < before.width * before.height; i += 1) {
+    for (let channel = 0; channel < 3; channel += 1) {
+      const delta = Math.abs(before.pixels[i * 3 + channel] - after.pixels[i * 3 + channel]);
+      maxDiff = Math.max(maxDiff, delta);
+    }
+  }
+  assert.ok(maxDiff <= 1, `颜色最多只应变一级，实测 ${maxDiff}`);
+});
+
 test('ordinary PNG without steganography is not flagged', async () => {
   const plain = new File([rgbaPngWithLsbPayload(40, Buffer.from('nothing hidden here'))], 'plain.png', {
     type: 'image/png',
