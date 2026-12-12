@@ -10,6 +10,8 @@
  * No network, no dependencies. Runs entirely in the browser.
  */
 
+import { crc32 } from './zip.js';
+
 const GROUP_ORDER = [
   'file',
   'camera',
@@ -260,9 +262,27 @@ export async function stripMetadata(blob, analysis = null, options = {}) {
   }
 
   let result;
-  if (format === 'jpeg') result = stripJpegBytes(bytes, keepColorProfile);
-  else if (format === 'png') result = stripPngBytes(bytes);
-  else result = stripWebpBytes(bytes);
+  if (format === 'jpeg') {
+    result = stripJpegBytes(bytes, keepColorProfile);
+  } else if (format === 'png') {
+    if (analysis?.stealth?.found) {
+      const rewritten = await rewritePngWithoutStealth(bytes, analysis);
+      if (rewritten) {
+        return {
+          blob: new Blob([rewritten.bytes], { type: 'image/png' }),
+          mime: 'image/png',
+          width: rewritten.width,
+          height: rewritten.height,
+          method: 'pixels-rewritten',
+          stealthRemoved: true,
+          removedBytes: Math.max(0, blob.size - rewritten.bytes.byteLength),
+        };
+      }
+    }
+    result = stripPngBytes(bytes);
+  } else {
+    result = stripWebpBytes(bytes);
+  }
 
   return {
     blob: new Blob([result.bytes], { type: mimeForFormat(format) }),
@@ -270,6 +290,7 @@ export async function stripMetadata(blob, analysis = null, options = {}) {
     width: result.width || analysis?.width || 0,
     height: result.height || analysis?.height || 0,
     method: 'container-stripped',
+    stealthRemoved: false,
     removedBytes: Math.max(0, blob.size - result.bytes.byteLength),
   };
 }
@@ -874,7 +895,9 @@ async function scanPngStealth(bytes, record) {
   if (header.colorType === 4 || header.colorType === 6) {
     carriers.push({ name: 'Alpha 通道', channels: [bpp - 1] });
   }
-  carriers.push({ name: 'RGB 通道', channels: [0, 1, 2] });
+  if (header.colorType === 2 || header.colorType === 6) {
+    carriers.push({ name: 'RGB 通道', channels: [0, 1, 2] });
+  }
 
   const previewCount = Math.floor(pixels.length / bpp);
   for (const carrier of carriers) {
@@ -915,6 +938,151 @@ async function scanPngStealth(bytes, record) {
   }
 
   record.stealth = { checked: true, found: false };
+}
+
+/* ---- 像素级删除 ---------------------------------------------------------- */
+
+function pngChunkBytes(type, data) {
+  const out = new Uint8Array(12 + data.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, data.length);
+  for (let i = 0; i < 4; i += 1) out[4 + i] = type.charCodeAt(i);
+  out.set(data, 8);
+  view.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+  return out;
+}
+
+// 逐行挑一种使绝对值和最小的过滤器，和 libpng 的常用启发式一致
+function filterPngRows(pixels, width, height, bpp) {
+  const stride = width * bpp;
+  const out = new Uint8Array(height * (stride + 1));
+  const previous = new Uint8Array(stride);
+  const candidate = new Uint8Array(stride);
+  const best = new Uint8Array(stride);
+
+  for (let y = 0; y < height; y += 1) {
+    const rowStart = y * stride;
+    let bestType = 0;
+    let bestScore = Infinity;
+
+    for (let type = 0; type <= 4; type += 1) {
+      let score = 0;
+      for (let x = 0; x < stride; x += 1) {
+        const value = pixels[rowStart + x];
+        const a = x >= bpp ? pixels[rowStart + x - bpp] : 0;
+        const b = y > 0 ? previous[x] : 0;
+        const c = x >= bpp && y > 0 ? previous[x - bpp] : 0;
+        let predicted;
+        if (type === 1) predicted = a;
+        else if (type === 2) predicted = b;
+        else if (type === 3) predicted = (a + b) >> 1;
+        else if (type === 4) predicted = paethPredictor(a, b, c);
+        else predicted = 0;
+        const encoded = (value - predicted) & 0xff;
+        candidate[x] = encoded;
+        score += encoded < 128 ? encoded : 256 - encoded;
+      }
+      if (score < bestScore) {
+        bestScore = score;
+        bestType = type;
+        best.set(candidate);
+      }
+    }
+
+    const outStart = y * (stride + 1);
+    out[outStart] = bestType;
+    out.set(best, outStart + 1);
+    previous.set(pixels.subarray(rowStart, rowStart + stride));
+  }
+
+  return out;
+}
+
+/*
+ * 把隐写载荷所在通道的最低位清零，再重新压缩像素数据。
+ * 只动那一个比特，其余像素值、色彩配置、透明信息全部原样保留；
+ * 布局不支持（隔行、16 位、索引色、APNG、超大图）时返回 null，由调用方如实报告。
+ */
+async function rewritePngWithoutStealth(bytes, analysis) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const chunks = [];
+  let header = null;
+  let animated = false;
+  let offset = 8;
+
+  while (offset + 12 <= bytes.length) {
+    const length = view.getUint32(offset);
+    const type = ascii(bytes, offset + 4, 4);
+    const dataStart = offset + 8;
+    const end = dataStart + length + 4;
+    if (end > bytes.length) return null;
+    if (type === 'IHDR' && length >= 13) {
+      header = {
+        width: view.getUint32(dataStart),
+        height: view.getUint32(dataStart + 4),
+        bitDepth: bytes[dataStart + 8],
+        colorType: bytes[dataStart + 9],
+        interlace: bytes[dataStart + 12],
+      };
+    } else if (type === 'acTL') {
+      animated = true;
+    }
+    chunks.push({ type, data: bytes.subarray(dataStart, dataStart + length), raw: bytes.subarray(offset, end) });
+    if (type === 'IEND') break;
+    offset = end;
+  }
+
+  if (!header || animated) return null;
+  if (header.bitDepth !== 8 || header.interlace !== 0) return null;
+  const bpp = pngChannelCount(header.colorType);
+  if (!bpp) return null;
+  if (header.width * header.height > STEALTH_MAX_PIXELS) return null;
+  if (!chunks.some((chunk) => chunk.type === 'IDAT')) return null;
+
+  let pixels;
+  try {
+    const raw = await inflate(concatBytes(chunks.filter((chunk) => chunk.type === 'IDAT').map((chunk) => chunk.data)));
+    pixels = unfilterPngRows(raw, header.width, header.height, bpp);
+  } catch {
+    return null;
+  }
+  if (pixels.length !== header.width * header.height * bpp) return null;
+
+  const alphaIndex = header.colorType === 4 || header.colorType === 6 ? bpp - 1 : -1;
+  const carrier = analysis?.stealth?.carrier;
+  let channels;
+  if (carrier === 'RGB 通道' && alphaIndex >= 0) channels = [0, 1, 2];
+  else if (carrier === 'Alpha 通道' && alphaIndex >= 0) channels = [alphaIndex];
+  else if (carrier === 'RGB 通道') channels = [0, 1, 2];
+  else channels = alphaIndex >= 0 ? [alphaIndex, 0, 1, 2] : [0, 1, 2];
+
+  const pixelCount = header.width * header.height;
+  for (let i = 0; i < pixelCount; i += 1) {
+    const base = i * bpp;
+    for (const channel of channels) pixels[base + channel] &= 0xfe;
+  }
+
+  let idat;
+  try {
+    idat = await deflate(filterPngRows(pixels, header.width, header.height, bpp));
+  } catch {
+    return null;
+  }
+
+  const parts = [bytes.subarray(0, 8)];
+  let written = false;
+  for (const chunk of chunks) {
+    if (chunk.type === 'IDAT') {
+      if (!written) {
+        parts.push(pngChunkBytes('IDAT', idat));
+        written = true;
+      }
+      continue;
+    }
+    parts.push(chunk.raw);
+  }
+
+  return { bytes: concatBytes(parts), width: header.width, height: header.height };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1731,6 +1899,12 @@ function elementText(xml, name) {
 async function inflate(bytes) {
   if (typeof DecompressionStream === 'undefined') throw new Error('浏览器不支持解压');
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+async function deflate(bytes) {
+  if (typeof CompressionStream === 'undefined') throw new Error('浏览器不支持压缩');
+  const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate'));
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
