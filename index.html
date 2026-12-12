@@ -84,6 +84,7 @@
             <svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg>
             <span>添加照片</span>
           </button>
+          <button class="button button-ghost" id="collageButton" type="button">拼图</button>
           <button class="button button-dark" id="zipButton" type="button" disabled title="先添加图片" aria-label="打包下载已选图片">
             <svg class="icon" aria-hidden="true"><use href="#i-archive" /></svg>
             <span>打包下载</span>
@@ -536,6 +537,7 @@
 
                 <fieldset class="position-fieldset">
                   <legend>放在哪里</legend>
+                  <p class="field-help">也可以在图片预览上拖动，调整当前图层的位置。</p>
                   <div class="position-grid" id="positionGrid">
                     <button type="button" data-position="top-left" aria-label="左上"></button>
                     <button type="button" data-position="top-center" aria-label="上中"></button>
@@ -623,6 +625,25 @@
 
     <div class="toast-region" id="toastRegion" aria-live="polite" aria-atomic="false"></div>
 
+    <dialog class="rename-dialog collage-dialog" id="collageDialog" aria-labelledby="collageTitle">
+      <div class="rename-dialog-head">
+        <div><h2 id="collageTitle">拼图编辑</h2><p id="collageSummary"></p></div>
+        <button class="icon-button" type="button" id="collageClose" aria-label="关闭拼图">✕</button>
+      </div>
+      <div class="collage-editor">
+        <div class="collage-preview"><canvas id="collageCanvas" aria-label="拼图预览"></canvas></div>
+        <div class="collage-controls">
+          <label class="field"><span>每行图片数</span><input class="text-input" id="collageColumns" type="number" min="1" max="10" value="2" /></label>
+          <label class="field"><span>选择图片</span><select class="select-input" id="collageItem"></select></label>
+          <label class="range-field"><span>大小 <output id="collageScaleValue">100%</output></span><input id="collageScale" type="range" min="25" max="300" value="100" /></label>
+          <label class="range-field"><span>水平位置 <output id="collageXValue">0%</output></span><input id="collageX" type="range" min="-100" max="100" value="0" /></label>
+          <label class="range-field"><span>垂直位置 <output id="collageYValue">0%</output></span><input id="collageY" type="range" min="-100" max="100" value="0" /></label>
+          <p class="field-help">每张图片独立调整。放大后超出方格的部分会被裁切。</p>
+          <button class="button button-ghost" id="collageReset" type="button">重置当前图片</button>
+          <button class="button button-accent" id="collageDownload" type="button">下载拼图 PNG</button>
+        </div>
+      </div>
+    </dialog>
     <dialog class="rename-dialog" id="renameDialog" aria-labelledby="renameTitle">
       <div class="rename-dialog-head">
         <div>

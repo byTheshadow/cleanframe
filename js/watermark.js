@@ -63,6 +63,8 @@ export function normalizeWatermark(input = {}) {
     font: FONT_STACKS[config.font] ? config.font : 'sans',
     shadow: Boolean(config.shadow),
     tile: Boolean(config.tile),
+    customX: Number.isFinite(config.customX) ? clamp(config.customX, 0, 1) : null,
+    customY: Number.isFinite(config.customY) ? clamp(config.customY, 0, 1) : null,
   };
 }
 
@@ -238,7 +240,9 @@ function drawTextWatermark(context, width, height, config, { fontSize, margin, m
     return;
   }
 
-  const center = anchorPosition(config.position, width, height, textWidth, textHeight, margin);
+  const center = config.customX != null && config.customY != null
+    ? { x: config.customX * width, y: config.customY * height }
+    : anchorPosition(config.position, width, height, textWidth, textHeight, margin);
   context.save();
   context.translate(center.x, center.y);
   if (config.rotation) context.rotate((config.rotation * Math.PI) / 180);
@@ -269,7 +273,9 @@ function drawLogoWatermark(context, width, height, config, { margin, minSide, lo
     return;
   }
 
-  const center = anchorPosition(config.position, width, height, logoWidth, logoHeight, margin);
+  const center = config.customX != null && config.customY != null
+    ? { x: config.customX * width, y: config.customY * height }
+    : anchorPosition(config.position, width, height, logoWidth, logoHeight, margin);
   context.save();
   context.translate(center.x, center.y);
   if (config.rotation) context.rotate((config.rotation * Math.PI) / 180);

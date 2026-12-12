@@ -215,6 +215,7 @@ function bindEvents() {
   els.loadDemoButton.addEventListener('click', loadDemoImages);
 
   els.zipButton.addEventListener('click', downloadZip);
+  $('#collageButton').addEventListener('click', makeCollage);
   els.selectAllCheckbox.addEventListener('change', () => {
     const check = els.selectAllCheckbox.checked;
     for (const item of state.items) item.checked = check;
@@ -395,6 +396,8 @@ function bindEvents() {
     const layer = currentLayer();
     if (!button || !layer) return;
     layer.position = button.dataset.position;
+    layer.customX = null;
+    layer.customY = null;
     syncPositionSelection(button.dataset.position);
     onWatermarkEdited();
   });
@@ -434,6 +437,27 @@ function bindEvents() {
   els.jobCancelButton.addEventListener('click', cancelJob);
 
   els.stageImage.addEventListener('load', handleStageImageLoad);
+  els.stageImage.addEventListener('pointerdown', (event) => {
+    const layer = currentLayer();
+    if (state.activeTab !== 'watermark' || !layer || layer.tile || !currentItem()) return;
+    event.preventDefault();
+    els.stageImage.setPointerCapture(event.pointerId);
+    const move = (pointer) => {
+      const rect = els.stageImage.getBoundingClientRect();
+      layer.customX = Math.min(1, Math.max(0, (pointer.clientX - rect.left) / rect.width));
+      layer.customY = Math.min(1, Math.max(0, (pointer.clientY - rect.top) / rect.height));
+      onWatermarkEdited();
+    };
+    const finish = () => {
+      els.stageImage.removeEventListener('pointermove', move);
+      els.stageImage.removeEventListener('pointerup', finish);
+      els.stageImage.removeEventListener('pointercancel', finish);
+    };
+    els.stageImage.addEventListener('pointermove', move);
+    els.stageImage.addEventListener('pointerup', finish);
+    els.stageImage.addEventListener('pointercancel', finish);
+    move(event);
+  });
   els.stageImage.addEventListener('error', handleStageImageError);
 
   document.addEventListener('paste', (event) => {
@@ -2283,6 +2307,7 @@ function downloadCurrent() {
   const name = useResult
     ? resultFileName(item, item.result)
     : sanitizeFileName(item.name, 'image.jpg');
+  if (!window.confirm(`即将下载：${downloadState(useResult ? item.result : null)}\n${name}\n\n继续下载吗？`)) return;
   downloadBlob(blob, name);
   if (state.activeTab === 'watermark' && !useResult) {
     showToast('当前下载的是原图；应用水印后可下载效果图。');
@@ -2300,6 +2325,8 @@ async function downloadZip() {
     name: item.result ? resultFileName(item, item.result) : sanitizeFileName(item.name, 'image.jpg'),
     blob: item.result ? item.result.blob : item.file,
   }));
+  const summary = summarizeDownloadStates(targets);
+  if (!window.confirm(`即将打包 ${targets.length} 张图片：\n${summary}\n\n继续下载吗？`)) return;
   const totalBytes = entries.reduce((sum, entry) => sum + entry.blob.size, 0);
   if (totalBytes > MAX_ZIP_BYTES) {
     showToast('待打包文件超过 450 MB，请减少勾选后分批下载。', {
@@ -2336,6 +2363,133 @@ async function downloadZip() {
   } finally {
     endJob();
   }
+}
+
+function downloadState(result) {
+  if (!result) return '原图';
+  if (result.hasWatermark && result.cleaned) return '已清理 + 水印';
+  if (result.hasWatermark) return '原图 + 水印';
+  if (result.cleaned) return '已清理';
+  return '处理结果';
+}
+
+function summarizeDownloadStates(items) {
+  const counts = new Map();
+  for (const item of items) {
+    const label = downloadState(item.result);
+    counts.set(label, (counts.get(label) || 0) + 1);
+  }
+  return [...counts].map(([label, count]) => `${label}：${count} 张`).join('\n');
+}
+
+async function makeCollage() {
+  if (state.busy) return;
+  const targets = selectedItems();
+  if (targets.length < 2) {
+    showToast('请先勾选至少两张图片。', { type: 'error' });
+    return;
+  }
+  const dialog = $('#collageDialog');
+  if (dialog.open) return;
+  const bitmaps = [];
+  beginJob({ label: '正在准备拼图', detail: `0 / ${targets.length}`, cancellable: false });
+  try {
+    for (let index = 0; index < targets.length; index += 1) {
+      bitmaps.push(await createImageBitmap(targets[index].result?.blob || targets[index].file));
+      updateJob({ label: '正在准备拼图', detail: `${index + 1} / ${targets.length}`, ratio: (index + 1) / targets.length });
+      await nextFrame();
+    }
+  } catch (error) {
+    bitmaps.forEach((bitmap) => bitmap.close?.());
+    showToast(`拼图准备失败：${error?.message || '未知错误'}`, { type: 'error' });
+    return;
+  } finally {
+    endJob();
+  }
+
+  const columnsInput = $('#collageColumns');
+  const itemSelect = $('#collageItem');
+  const preview = $('#collageCanvas');
+  const controls = { scale: $('#collageScale'), x: $('#collageX'), y: $('#collageY') };
+  const adjustments = targets.map(() => ({ scale: 100, x: 0, y: 0 }));
+  columnsInput.value = String(Math.ceil(Math.sqrt(targets.length)));
+  itemSelect.replaceChildren(...targets.map((item, index) => {
+    const option = document.createElement('option');
+    option.value = String(index);
+    option.textContent = `${index + 1}. ${item.name}（${downloadState(item.result)}）`;
+    return option;
+  }));
+  $('#collageSummary').textContent = `共 ${targets.length} 张：${summarizeDownloadStates(targets).replaceAll('\n', '，')}`;
+
+  function render(canvas, cell) {
+    const columns = Math.max(1, Math.min(10, Math.floor(Number(columnsInput.value) || 1)));
+    const rows = Math.ceil(targets.length / columns);
+    canvas.width = columns * cell;
+    canvas.height = rows * cell;
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('无法创建拼图画布');
+    context.fillStyle = '#ffffff';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    bitmaps.forEach((bitmap, index) => {
+      const { scale, x, y } = adjustments[index];
+      const factor = Math.min(cell / bitmap.width, cell / bitmap.height) * scale / 100;
+      const width = bitmap.width * factor;
+      const height = bitmap.height * factor;
+      const left = (index % columns) * cell;
+      const top = Math.floor(index / columns) * cell;
+      context.save();
+      context.beginPath();
+      context.rect(left, top, cell, cell);
+      context.clip();
+      context.drawImage(bitmap, left + (cell - width) / 2 + x * cell / 100, top + (cell - height) / 2 + y * cell / 100, width, height);
+      context.restore();
+    });
+  }
+  function redraw() { render(preview, 160); }
+  function sync() {
+    const adjustment = adjustments[Number(itemSelect.value)];
+    for (const key of Object.keys(controls)) {
+      controls[key].value = String(adjustment[key]);
+      $(`#collage${key === 'scale' ? 'Scale' : key.toUpperCase()}Value`).textContent = `${adjustment[key]}%`;
+    }
+  }
+  columnsInput.oninput = redraw;
+  itemSelect.onchange = sync;
+  for (const key of Object.keys(controls)) {
+    controls[key].oninput = () => {
+      adjustments[Number(itemSelect.value)][key] = Number(controls[key].value);
+      sync();
+      redraw();
+    };
+  }
+  $('#collageReset').onclick = () => {
+    adjustments[Number(itemSelect.value)] = { scale: 100, x: 0, y: 0 };
+    sync();
+    redraw();
+  };
+  $('#collageClose').onclick = () => dialog.close();
+  dialog.onclose = () => bitmaps.forEach((bitmap) => bitmap.close?.());
+  $('#collageDownload').onclick = async () => {
+    const button = $('#collageDownload');
+    button.disabled = true;
+    try {
+      const columns = Math.max(1, Math.min(10, Math.floor(Number(columnsInput.value) || 1)));
+      const rows = Math.ceil(targets.length / columns);
+      const cell = Math.min(800, Math.floor(8000 / Math.max(columns, rows)));
+      const canvas = document.createElement('canvas');
+      render(canvas, cell);
+      const blob = await new Promise((resolve, reject) => canvas.toBlob((result) => result ? resolve(result) : reject(new Error('无法导出拼图')), 'image/png'));
+      downloadBlob(blob, 'cleanframe-collage.png');
+      showToast('拼图已生成并开始下载。');
+    } catch (error) {
+      showToast(`拼图失败：${error?.message || '未知错误'}`, { type: 'error' });
+    } finally {
+      button.disabled = false;
+    }
+  };
+  sync();
+  redraw();
+  dialog.showModal();
 }
 
 function resultFileName(item, result) {

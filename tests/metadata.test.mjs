@@ -322,6 +322,26 @@ test('official NovelAI alpha-LSB layout is detected and removed', async () => {
   assert.ok(alphaMax <= 1, `alpha 最多只应差最低位，实测 ${alphaMax}`);
 });
 
+test('NovelAI alpha cleanup also removes PNG text metadata', async () => {
+  const hidden = JSON.stringify({ Comment: JSON.stringify({ prompt: 'secret alpha prompt' }) });
+  const png = Buffer.from(novelAiPngWithAlphaPayload(40, hidden));
+  const textChunk = pngChunk('tEXt', Buffer.from('Comment\0secret text prompt'));
+  const input = Buffer.concat([png.subarray(0, -12), textChunk, png.subarray(-12)]);
+  const file = new File([input], 'both.png', { type: 'image/png' });
+  const before = await inspectImage(file);
+  assert.equal(before.stealth.found, true);
+  assert.ok(before.metadataBytes > 0);
+  const result = await stripMetadata(file, before);
+  const bytes = Buffer.from(await result.blob.arrayBuffer());
+  const after = await inspectImage(result.blob, 'clean.png');
+  assert.equal(result.stealthRemoved, true);
+  assert.equal(after.stealth.found, false);
+  assert.equal(after.metadataBytes, 0);
+  assert.equal(bytes.includes(Buffer.from('secret text prompt')), false);
+  const pixels = decodeRgba(bytes).pixels;
+  for (let i = 3; i < pixels.length; i += 4) assert.equal(pixels[i] & 1, 0);
+});
+
 test('pixel LSB steganography is reported instead of silently ignored', async () => {
   const hidden = JSON.stringify({ prompt: 'hidden prompt', seed: 42 });
   const payload = Buffer.concat([

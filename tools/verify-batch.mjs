@@ -253,6 +253,7 @@ async function main() {
 
     await client.send('Page.navigate', { url: `http://127.0.0.1:${httpPort}/index.html` });
     await waitFor('page load', () => evaluate('document.readyState === "complete"'));
+    await evaluate('window.confirm = () => true');
 
     // 1. Load three real photos through the file input.
     const { root: docRoot } = await client.send('DOM.getDocument', { depth: -1 });
@@ -306,6 +307,25 @@ async function main() {
     const names = await evaluate(`Array.from(document.querySelectorAll('#fileList .file-name, #fileList strong')).map(function (n) { return n.textContent; })`);
     check('library shows renamed files', names.some((name) => name.indexOf(BASE_NAME) !== -1), JSON.stringify(names).slice(0, 200));
 
+    // Verify the collage editor keeps independent settings and can export.
+    await evaluate(`document.getElementById('collageButton').click()`);
+    await waitFor('collage editor open', () => evaluate(`document.getElementById('collageDialog').open`));
+    const collage = await evaluate(`(function () {
+      const scale = document.getElementById('collageScale');
+      const item = document.getElementById('collageItem');
+      scale.value = '150'; scale.dispatchEvent(new Event('input', { bubbles: true }));
+      item.value = '1'; item.dispatchEvent(new Event('change', { bubbles: true }));
+      const second = scale.value;
+      item.value = '0'; item.dispatchEvent(new Event('change', { bubbles: true }));
+      return { first: scale.value, second, width: document.getElementById('collageCanvas').width };
+    })()`);
+    check('collage keeps per-image sizing', collage.first === '150' && collage.second === '100' && collage.width > 0, JSON.stringify(collage));
+    await evaluate(`document.getElementById('collageDownload').click()`);
+    const collageFile = await waitForFile('collage PNG', /collage\.png$/i);
+    const collageBytes = await readFile(collageFile);
+    check('collage exports a real PNG', collageBytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])));
+    await evaluate(`document.getElementById('collageClose').click()`);
+
     // 5. Export the selection as ZIP.
     await evaluate(`document.getElementById('zipButton').click()`);
     const zipFile = await waitForFile('zip download', /\.zip$/i);
@@ -326,7 +346,7 @@ async function main() {
 
     // 6. Single-photo download still works alongside the batch export.
     await evaluate(`document.getElementById('downloadCurrentButton').click()`);
-    const jpgFile = await waitForFile('single download', /\.(jpe?g|png|webp)$/i);
+    const jpgFile = await waitForFile('single download', /\.jpe?g$/i);
     const jpg = await readFile(jpgFile);
     check('single download produces a JPEG', jpg[0] === 0xff && jpg[1] === 0xd8, `${jpgFile.split(/[\\/]/).pop()} ${jpg.length} bytes`);
 

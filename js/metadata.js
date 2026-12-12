@@ -1189,7 +1189,7 @@ async function rewritePngWithoutStealth(bytes, analysis) {
       }
       continue;
     }
-    parts.push(chunk.raw);
+    if (shouldKeepPngChunk(chunk.type)) parts.push(chunk.raw);
   }
 
   return { bytes: concatBytes(parts), width: header.width, height: header.height };
